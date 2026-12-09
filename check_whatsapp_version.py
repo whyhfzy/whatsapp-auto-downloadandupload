@@ -121,8 +121,26 @@ def download_apk(detail_url):
         os.remove(file_path)
     download_page_url = detail_url.rstrip("/") + "/dw"
 
+    # 代理（可选）：GitHub Actions 的机房 IP + 无头浏览器容易被 Uptodown
+    # 认成机器人，点下载后迟迟不启动。走住宅代理可大幅降低被拦截概率。
+    # 在仓库 Secrets 里配 PROXY_SERVER / PROXY_USERNAME / PROXY_PASSWORD，
+    # 不配则直连（保持原行为）。
+    proxy = None
+    proxy_server = os.environ.get("PROXY_SERVER")
+    if proxy_server:
+        proxy = {"server": proxy_server}
+        proxy_user = os.environ.get("PROXY_USERNAME")
+        proxy_pass = os.environ.get("PROXY_PASSWORD")
+        if proxy_user:
+            proxy["username"] = proxy_user
+        if proxy_pass:
+            proxy["password"] = proxy_pass
+
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        launch_kwargs = {}
+        if proxy:
+            launch_kwargs["proxy"] = proxy
+        browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(
             user_agent=HEADERS["User-Agent"], accept_downloads=True
         )
