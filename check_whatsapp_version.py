@@ -147,10 +147,9 @@ def download_apk(detail_url):
         button = page.locator("#detail-download-button")
         button.scroll_into_view_if_needed()
 
-        # 点按钮后会过 Turnstile 验证再取下载地址，下载事件可能在
-        # 任意页面触发，用 context 级监听更稳妥
+        # 点按钮后会过 Turnstile 验证再取下载地址，然后在当前页触发下载
         try:
-            with context.expect_download(timeout=180000) as download_info:
+            with page.expect_download(timeout=180000) as download_info:
                 button.click()
             download = download_info.value
             download.save_as(file_path)
