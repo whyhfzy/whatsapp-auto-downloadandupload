@@ -136,10 +136,16 @@ def download_apk(detail_url):
         if proxy_pass:
             proxy["password"] = proxy_pass
 
+    # 有界面模式（可选）：无头浏览器即使走了住宅代理，仍可能被
+    # Turnstile 认出。设 HEADLESS=0 时用有界面模式启动，须配合
+    # xvfb-run（GitHub ubuntu 镜像自带）；默认仍为无头。
+    headless = os.environ.get("HEADLESS", "1") not in ("0", "false", "False")
+
     with sync_playwright() as p:
-        launch_kwargs = {}
+        launch_kwargs = {"headless": headless}
         if proxy:
             launch_kwargs["proxy"] = proxy
+            print(f"浏览器代理: {proxy['server']}")
         browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(
             user_agent=HEADERS["User-Agent"], accept_downloads=True
