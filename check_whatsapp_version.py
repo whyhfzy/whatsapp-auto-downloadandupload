@@ -105,38 +105,63 @@ def save_state(data):
 
 def download_apk(detail_url):
     """
-    用 Playwright 打开下载页，等倒计时结束后点击下载按钮，
-    抓到真实 APK 文件并存为 whatsapp.apk（文件名固定，不用改名）。
-    Uptodown 下载页地址通常是详情页地址 + /download。
+    用 Playwright 下载真实 APK，存为 whatsapp.apk（文件名固定，不用改名）。
+    Uptodown 现在的流程（2026-12-09 实测）：
+    - 旧的 /download 地址已 301 跳回详情页，不能再用；
+    - 真正的下载页是详情页地址 + /dw；
+    - 下载页上有 #detail-download-button（JS 渲染，点它会先过
+      Turnstile 验证、再调 /ajax/app/.../download-url 取下载地址，
+      然后触发 dw.uptodown.com 的文件下载）。
     """
     from playwright.sync_api import sync_playwright
 
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     file_path = os.path.join(DOWNLOAD_DIR, APK_FILENAME)
-    download_page_url = detail_url.rstrip("/") + "/download"
+    if os.path.exists(file_path):
+        os.remove(file_path)
+    download_page_url = detail_url.rstrip("/") + "/dw"
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page(user_agent=HEADERS["User-Agent"])
+        context = browser.new_context(
+            user_agent=HEADERS["User-Agent"], accept_downloads=True
+        )
+        page = context.new_page()
         page.goto(download_page_url, timeout=60000, wait_until="domcontentloaded")
 
-        # Uptodown 下载按钮常见 id 是 detail-download-button，
-        # 倒计时结束前是 disabled 状态，结束后才能点击。
+        # 下载按钮由 JS 渲染，倒计时结束前可能是 disabled，先等它可用。
+        # 不再用“含下载文案的链接”做兜底：上次兜底误点了导航栏里
+        # 指向 marketplace 的链接，导致点击超时。
         try:
             page.wait_for_selector(
-                "#detail-download-button:not([disabled])", timeout=45000
+                "#detail-download-button:not([disabled])",
+                state="visible",
+                timeout=60000,
             )
-            button_selector = "#detail-download-button"
         except Exception:
-            # 兜底：找页面上文案包含"下载"或 download 的可点击按钮/链接
-            button_selector = "a:has-text('下载'), button:has-text('下载'), a:has-text('Download')"
-            page.wait_for_selector(button_selector, timeout=15000)
+            browser.close()
+            raise RuntimeError(
+                "下载按钮 #detail-download-button 在 60 秒内未出现，"
+                "下载页结构可能已发生变化。"
+            )
+        button = page.locator("#detail-download-button")
+        button.scroll_into_view_if_needed()
 
-        with page.expect_download(timeout=90000) as download_info:
-            page.click(button_selector)
-        download = download_info.value
-        download.save_as(file_path)
-        browser.close()
+        # 点按钮后会过 Turnstile 验证再取下载地址，下载事件可能在
+        # 任意页面触发，用 context 级监听更稳妥
+        try:
+            with context.expect_download(timeout=180000) as download_info:
+                button.click()
+            download = download_info.value
+            download.save_as(file_path)
+        except Exception as e:
+            raise RuntimeError(
+                "点击下载按钮后 180 秒内未开始下载，"
+                "可能是 Turnstile 验证未通过或下载页结构已变。"
+                f"原始错误：{e}"
+            )
+        finally:
+            browser.close()
 
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
         raise RuntimeError("APK 下载失败或文件为空，下载页结构可能已发生变化。")
