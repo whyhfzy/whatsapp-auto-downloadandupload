@@ -1,8 +1,8 @@
 name: Check WhatsApp Version
 
 on:
-  # schedule:
-  #   - cron: '0 * * * *'   # 每小时整点检查一次，可自行调整
+  schedule:
+    - cron: '0 * * * *'   # 每小时整点检查一次，可自行调整
   workflow_dispatch: {}    # 允许在 Actions 页面手动点击运行，方便测试
 
 permissions:
