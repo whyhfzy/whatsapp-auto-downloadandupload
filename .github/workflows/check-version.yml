@@ -39,7 +39,8 @@ jobs:
           PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
-        run: python check_whatsapp_version.py
+          HEADLESS: "0"
+        run: xvfb-run -a python check_whatsapp_version.py
 
       - name: 提交更新后的版本记录
         run: |
