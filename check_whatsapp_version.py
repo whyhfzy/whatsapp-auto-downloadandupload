@@ -301,6 +301,17 @@ def main():
                 version = get_latest_version(page)
             except Exception as e:
                 print(f"抓取失败: {e}")
+                # 版本检测失败也要发通知，否则静默退出、用户收不到任何提醒
+                #（Run #7 就是这样丢的：Cloudflare 检查 3 次重试未过，无通知）
+                title = "WhatsApp 版本检测失败（自动重试中）"
+                content = (
+                    f"上次记录版本：{last_version}\n\n"
+                    f"检测出错：{e}\n\n"
+                    f"每小时会自动再试一次；老仓库 toptizinet 的通知渠道仍在跑，"
+                    f"新版本出来不会漏。详情页：{APKMIRROR_APP_URL}"
+                )
+                send_serverchan(title, content)
+                send_telegram(title, content)
                 browser.close()
                 sys.exit(1)
 
