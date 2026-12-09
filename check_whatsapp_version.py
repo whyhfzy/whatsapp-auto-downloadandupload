@@ -1,17 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-监测 Uptodown 上 WhatsApp 的版本更新。
+监测 APKMirror 上 WhatsApp 的版本更新（2026-12-09 起改用 APKMirror，
+Uptodown 的无形 Turnstile 拦住了所有自动化浏览器，见下方说明）。
 逻辑：
-1. 访问搜索页，找到 WhatsApp 的详情页链接（详情页比搜索页结构更稳定）
-2. 从详情页提取当前版本号
-3. 和上次记录的版本号（存在 last_version.json 里）对比
-4. 如果不同：
-   a. 用 Playwright 模拟浏览器，从下载页拿到真实 APK 文件，存为 whatsapp.apk
+1. 用 patchright 浏览器打开 APKMirror 的 WhatsApp 应用页，
+   从 "About WhatsApp X.Y.Z" 取最新稳定版
+2. 和上次记录的版本号（存在 last_version.json 里）对比
+3. 如果不同：
+   a. 在同一浏览器会话里走 APKMirror 下载流拿到真实 APK，
+      存为 whatsapp.apk
    b. 删除 R2 里旧的 whatsapp.apk
    c. 把新版 whatsapp.apk 上传到 R2（同名）
    d. 通过 Server酱 / Telegram 发送通知（下载地址不变）
    e. 更新记录
+
+APKMirror 下载流（2026-12-09 本地实测通过）：
+- 应用页：https://www.apkmirror.com/apk/whatsapp-inc/whatsapp-messenger/
+  （页面过 Cloudflare 检查，须等标题不再是 "Just a moment..."）
+- 版本页：应用页 + whatsapp-{版本-横线}-release/
+  （如 whatsapp-2-26-48-75-release/），滚动加载后出现变体下载页链接
+- 变体下载页：...-android-apk-download/（nodpi 通用单 APK，约 160MB）
+- 变体页上有 DOWNLOAD APK 按钮，href 是带 key 的直链
+  （.../download/?key=...&forcebaseapk=true），直接导航到该直链即触发下载；
+  注意：点按钮在实测中 90 秒未触发下载，必须用直接导航。
+  直链实际指向 APKMirror 的 R2 预签名地址。
+- 注意：不要用页面上版本号最大的链接当最新版——2.26.49.x 这类是
+  beta，稳定版以应用页 "About WhatsApp X" 为准。
 
 注意：文件名固定为 whatsapp.apk，因为公开分享链接已经发布到别的网站，
 不能改名。R2 里的对象始终只有一个，上传即同名覆盖。
@@ -24,9 +39,8 @@ import sys
 import time
 
 import requests
-from bs4 import BeautifulSoup
 
-SEARCH_URL = "https://cn.uptodown.com/android/search?query=whatsapp"
+APKMIRROR_APP_URL = "https://www.apkmirror.com/apk/whatsapp-inc/whatsapp-messenger/"
 STATE_FILE = "last_version.json"
 DOWNLOAD_DIR = "downloads"
 APK_FILENAME = "whatsapp.apk"  # 固定名，公开分享链接就指这个文件
@@ -36,56 +50,6 @@ HEADERS = {
         "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
     )
 }
-
-
-def get_whatsapp_detail_url():
-    """在搜索结果页中找到 WhatsApp 详情页的链接"""
-    resp = requests.get(SEARCH_URL, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-
-    candidates = soup.select("a[href*='uptodown.com']")
-    scored = []
-    for a in candidates:
-        href = a.get("href", "")
-        if not href:
-            continue
-        # 详情页链接通常形如 https://whatsapp.en.uptodown.com/android
-        # 或 https://cn.uptodown.com/android/whatsapp
-        if re.search(r"whatsapp[\w\-\.]*uptodown\.com", href) or re.search(
-            r"/android/whatsapp(?:-messenger)?/?$", href
-        ):
-            scored.append(href)
-
-    if scored:
-        # 去重，取第一个
-        return scored[0]
-
-    raise RuntimeError(
-        "未能在搜索结果中找到 WhatsApp 的详情页链接，"
-        "页面结构可能已发生变化，需要人工检查一次搜索页 HTML。"
-    )
-
-
-def get_version_from_detail(url):
-    """从详情页提取版本号"""
-    resp = requests.get(url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-
-    version_tag = soup.select_one("div.version") or soup.select_one("span.version")
-    if version_tag and version_tag.get_text(strip=True):
-        return version_tag.get_text(strip=True), url
-
-    text = soup.get_text(" ", strip=True)
-    m = re.search(r"(\d+\.\d+(?:\.\d+){1,3})", text)
-    if m:
-        return m.group(1), url
-
-    raise RuntimeError(
-        "未能在详情页提取版本号，页面结构可能已发生变化，"
-        "需要人工检查一次详情页 HTML。"
-    )
 
 
 def load_last_state():
@@ -103,106 +67,105 @@ def save_state(data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def download_apk(detail_url):
-    """
-    用 Playwright 下载真实 APK，存为 whatsapp.apk（文件名固定，不用改名）。
-    Uptodown 现在的流程（2026-12-09 实测）：
-    - 旧的 /download 地址已 301 跳回详情页，不能再用；
-    - 真正的下载页是详情页地址 + /dw；
-    - 下载页上有 #detail-download-button（JS 渲染，点它会先过
-      Turnstile 验证、再调 /ajax/app/.../download-url 取下载地址，
-      然后触发 dw.uptodown.com 的文件下载）。
-    """
-    from patchright.sync_api import sync_playwright
+def wait_for_real_page(page, timeout=60):
+    """等 Cloudflare 检查通过：标题不再是 'Just a moment...'。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        title = (page.title() or "").lower()
+        if "just a moment" not in title and "attention required" not in title:
+            return True
+        page.wait_for_timeout(3000)
+    return False
 
+
+def goto_with_cf_retry(page, url, tries=3, wait_each=60):
+    """打开页面并等 Cloudflare 通过；卡住就刷新重试（换个新的验证）。"""
+    for attempt in range(1, tries + 1):
+        page.goto(url, timeout=90000, wait_until="domcontentloaded")
+        if wait_for_real_page(page, wait_each):
+            return
+        print(f"Cloudflare 检查未通过（第 {attempt}/{tries} 次），刷新重试 ...")
+        page.wait_for_timeout(2000)
+    raise RuntimeError(f"打开 {url} 后 {tries} 次均未通过 Cloudflare 检查。")
+
+
+def get_latest_version(page):
+    """在 APKMirror 应用页取最新稳定版（About WhatsApp X）。"""
+    goto_with_cf_retry(page, APKMIRROR_APP_URL)
+    page.wait_for_timeout(5000)
+    text = page.content()
+    m = re.search(r"About WhatsApp\s+(\d+\.\d+\.\d+(?:\.\d+)?)", text)
+    if not m:
+        raise RuntimeError(
+            "未在 APKMirror 应用页找到 'About WhatsApp X' 版本号，"
+            "页面结构可能已发生变化。"
+        )
+    return m.group(1)
+
+
+def download_apk_apkmirror(page, version):
+    """
+    在已打开的浏览器会话里走 APKMirror 下载流，存为 whatsapp.apk。
+    返回本地文件路径。
+    """
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     file_path = os.path.join(DOWNLOAD_DIR, APK_FILENAME)
     if os.path.exists(file_path):
         os.remove(file_path)
-    download_page_url = detail_url.rstrip("/") + "/dw"
 
-    # 代理（可选）：GitHub Actions 的机房 IP + 无头浏览器容易被 Uptodown
-    # 认成机器人，点下载后迟迟不启动。走住宅代理可大幅降低被拦截概率。
-    # 在仓库 Secrets 里配 PROXY_SERVER / PROXY_USERNAME / PROXY_PASSWORD，
-    # 不配则直连（保持原行为）。
-    proxy = None
-    proxy_server = os.environ.get("PROXY_SERVER")
-    if proxy_server:
-        proxy = {"server": proxy_server}
-        proxy_user = os.environ.get("PROXY_USERNAME")
-        proxy_pass = os.environ.get("PROXY_PASSWORD")
-        if proxy_user:
-            proxy["username"] = proxy_user
-        if proxy_pass:
-            proxy["password"] = proxy_pass
+    slug = version.replace(".", "-")
+    version_url = (
+        f"https://www.apkmirror.com/apk/whatsapp-inc/whatsapp-messenger/"
+        f"whatsapp-{slug}-release/"
+    )
+    print(f"版本页: {version_url}")
+    goto_with_cf_retry(page, version_url)
+    page.wait_for_timeout(5000)
 
-    # 有界面模式（可选）：无头浏览器即使走了住宅代理，仍可能被
-    # Turnstile 认出。设 HEADLESS=0 时用有界面模式启动，须配合
-    # xvfb-run（GitHub ubuntu 镜像自带）；默认仍为无头。
-    headless = os.environ.get("HEADLESS", "1") not in ("0", "false", "False")
+    # 变体链接是懒加载的，滚动几次再取
+    for _ in range(6):
+        page.mouse.wheel(0, 2000)
+        page.wait_for_timeout(1500)
+    dlinks = page.eval_on_selector_all(
+        "a[href*='-android-apk-download/']",
+        "els => [...new Set(els.map(e => e.getAttribute('href')))]",
+    )
+    dlinks = [l for l in dlinks if l and not l.endswith("#disqus_thread")]
+    if not dlinks:
+        raise RuntimeError("版本页滚动后仍未找到变体下载页链接，页面结构可能已变。")
+    print(f"变体下载页: {len(dlinks)} 个")
+    # 优先 nodpi 通用单 APK，否则取第一个
+    pick = next((l for l in dlinks if "nodpi" in l.lower()), dlinks[0])
+    print(f"选变体: {pick}")
 
-    with sync_playwright() as p:
-        launch_kwargs = {"headless": headless}
-        if proxy:
-            launch_kwargs["proxy"] = proxy
-            print(f"浏览器代理: {proxy['server']}")
-        browser = p.chromium.launch(**launch_kwargs)
-        context = browser.new_context(
-            user_agent=HEADERS["User-Agent"], accept_downloads=True
-        )
-        page = context.new_page()
-        page.goto(download_page_url, timeout=60000, wait_until="domcontentloaded")
+    variant_url = "https://www.apkmirror.com" + pick
+    goto_with_cf_retry(page, variant_url)
+    page.wait_for_timeout(5000)
+    print(f"变体页标题: {page.title()}")
 
-        # 下载按钮由 JS 渲染，倒计时结束前可能是 disabled，先等它可用。
-        # 不再用“含下载文案的链接”做兜底：上次兜底误点了导航栏里
-        # 指向 marketplace 的链接，导致点击超时。
-        try:
-            page.wait_for_selector(
-                "#detail-download-button:not([disabled])",
-                state="visible",
-                timeout=60000,
-            )
-        except Exception:
-            browser.close()
-            raise RuntimeError(
-                "下载按钮 #detail-download-button 在 60 秒内未出现，"
-                "下载页结构可能已发生变化。"
-            )
-        button = page.locator("#detail-download-button")
-        button.scroll_into_view_if_needed()
+    btn = page.query_selector("a.downloadButton")
+    href = btn.get_attribute("href") if btn else None
+    if not href:
+        raise RuntimeError("变体页未找到 DOWNLOAD APK 按钮，页面结构可能已变。")
+    download_url = "https://www.apkmirror.com" + href
+    print(f"下载直链: {download_url[:120]}...")
 
-        # 点按钮后会过 Turnstile 验证再取下载地址，然后在当前页触发下载
-        try:
-            with page.expect_download(timeout=180000) as download_info:
-                button.click()
-            download = download_info.value
-            download.save_as(file_path)
-        except Exception as e:
-            # 失败时留现场：截图 + 页面 HTML + 是否有 Turnstile iframe，
-            # 供 Actions artifacts 里查看到底卡在哪一步。
-            try:
-                page.screenshot(path="download-failure.png")
-                with open("download-failure.html", "w", encoding="utf-8") as f:
-                    f.write(page.content())
-                turnstile = any(
-                    "challenges.cloudflare.com" in (fr.url or "")
-                    for fr in page.frames
-                )
-                print(f"诊断：Turnstile iframe 是否存在: {turnstile}")
-                print(f"诊断：当前页面标题: {page.title()}")
-            except Exception as diag_e:
-                print(f"诊断信息收集失败: {diag_e}")
-            raise RuntimeError(
-                "点击下载按钮后 180 秒内未开始下载，"
-                "可能是 Turnstile 验证未通过或下载页结构已变。"
-                f"原始错误：{e}"
-            )
-        finally:
-            browser.close()
+    # 直接导航到直链触发下载（点按钮实测不触发下载）
+    try:
+        with page.expect_download(timeout=600000) as download_info:
+            page.goto(download_url, timeout=90000)
+        download = download_info.value
+        print(f"下载已触发，文件名: {download.suggested_filename}")
+        download.save_as(file_path)
+    except Exception as e:
+        raise RuntimeError(f"导航到下载直链后 10 分钟内未开始下载：{e}")
 
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
-        raise RuntimeError("APK 下载失败或文件为空，下载页结构可能已发生变化。")
-
+        raise RuntimeError("APK 下载失败或文件为空。")
+    size_mb = os.path.getsize(file_path) / 1024 / 1024
+    print(f"下载完成: {file_path}（{size_mb:.2f} MB）")
+    if size_mb < 50:
+        raise RuntimeError(f"APK 文件过小（{size_mb:.2f} MB），可能不是完整安装包。")
     return file_path
 
 
@@ -299,48 +262,90 @@ def send_telegram(title, content):
 
 
 def main():
-    try:
-        detail_url = get_whatsapp_detail_url()
-        version, final_url = get_version_from_detail(detail_url)
-    except Exception as e:
-        print(f"抓取失败: {e}")
-        sys.exit(1)
+    # 代理（可选）：GitHub Actions 的机房 IP + 自动化浏览器容易被
+    # Cloudflare 认成机器人。走住宅代理可大幅降低被拦截概率。
+    # 在仓库 Secrets 里配 PROXY_SERVER / PROXY_USERNAME / PROXY_PASSWORD，
+    # 不配则直连（保持原行为）。
+    proxy = None
+    proxy_server = os.environ.get("PROXY_SERVER")
+    if proxy_server:
+        proxy = {"server": proxy_server}
+        proxy_user = os.environ.get("PROXY_USERNAME")
+        proxy_pass = os.environ.get("PROXY_PASSWORD")
+        if proxy_user:
+            proxy["username"] = proxy_user
+        if proxy_pass:
+            proxy["password"] = proxy_pass
+
+    # 有界面模式（可选）：设 HEADLESS=0 时用有界面模式启动，须配合
+    # xvfb-run（GitHub ubuntu 镜像自带）；默认仍为无头。
+    headless = os.environ.get("HEADLESS", "1") not in ("0", "false", "False")
+
+    from patchright.sync_api import sync_playwright
 
     state = load_last_state()
     last_version = state.get("version")
 
-    print(f"当前检测到版本: {version}（上次记录: {last_version}）")
-
-    if last_version is None:
-        save_state({"version": version, "url": final_url})
-        print("首次运行，已记录版本号，不发送通知，不下载。")
-        return
-
-    if version == last_version:
-        print("版本未变化，无需通知。")
-        return
-
-    # 1. 先下载新版 APK（文件名就是 whatsapp.apk，不用改名）
-    #    下载完成之前 R2 里还是旧版，公开链接正常可用。
-    print("检测到新版本，开始下载 APK ...")
-    try:
-        apk_path = download_apk(final_url)
-        print(f"下载完成: {apk_path}")
-    except Exception as e:
-        print(f"下载 APK 失败: {e}")
-        title = "WhatsApp 有新版本（自动下载失败，需手动处理）"
-        content = (
-            f"新版本：{version}\n旧版本：{last_version}\n\n"
-            f"自动下载出错：{e}\n\n"
-            f"详情页：{final_url}"
+    with sync_playwright() as p:
+        launch_kwargs = {"headless": headless}
+        if proxy:
+            launch_kwargs["proxy"] = proxy
+            print(f"浏览器代理: {proxy['server']}")
+        browser = p.chromium.launch(**launch_kwargs)
+        context = browser.new_context(
+            user_agent=HEADERS["User-Agent"], accept_downloads=True
         )
-        send_serverchan(title, content)
-        send_telegram(title, content)
-        sys.exit(1)
+        page = context.new_page()
+        try:
+            try:
+                version = get_latest_version(page)
+            except Exception as e:
+                print(f"抓取失败: {e}")
+                browser.close()
+                sys.exit(1)
+
+            print(f"当前检测到版本: {version}（上次记录: {last_version}）")
+
+            if last_version is None:
+                save_state({"version": version, "url": APKMIRROR_APP_URL})
+                print("首次运行，已记录版本号，不发送通知，不下载。")
+                browser.close()
+                return
+
+            if version == last_version:
+                print("版本未变化，无需通知。")
+                browser.close()
+                return
+
+            # 1. 先下载新版 APK（文件名就是 whatsapp.apk，不用改名）
+            print("检测到新版本，开始下载 APK ...")
+            try:
+                apk_path = download_apk_apkmirror(page, version)
+            except Exception as e:
+                print(f"下载 APK 失败: {e}")
+                # 失败时留现场：截图 + 页面 HTML，供 Actions artifacts 查看
+                try:
+                    page.screenshot(path="download-failure.png")
+                    with open("download-failure.html", "w", encoding="utf-8") as f:
+                        f.write(page.content())
+                    print(f"诊断：当前页面标题: {page.title()}")
+                    print(f"诊断：当前 URL: {page.url}")
+                except Exception as diag_e:
+                    print(f"诊断信息收集失败: {diag_e}")
+                title = "WhatsApp 有新版本（自动下载失败，需手动处理）"
+                content = (
+                    f"新版本：{version}\n旧版本：{last_version}\n\n"
+                    f"自动下载出错：{e}\n\n"
+                    f"详情页：{APKMIRROR_APP_URL}"
+                )
+                send_serverchan(title, content)
+                send_telegram(title, content)
+                browser.close()
+                sys.exit(1)
+        finally:
+            browser.close()
 
     # 2. 删除 R2 里的旧版 whatsapp.apk
-    #    下载已完成才删：公开链接只断开删除到上传成功之间的几秒，
-    #    而不是下载全程的几分钟。
     print("开始删除 R2 里的旧版本 ...")
     try:
         delete_from_r2(APK_FILENAME)
@@ -359,7 +364,7 @@ def main():
         content = (
             f"新版本：{version}\n旧版本：{last_version}\n\n"
             f"上传 R2 出错：{e}\n\n"
-            f"详情页：{final_url}"
+            f"详情页：{APKMIRROR_APP_URL}"
         )
         send_serverchan(title, content)
         send_telegram(title, content)
@@ -371,14 +376,14 @@ def main():
         f"检测到 WhatsApp 版本更新\n\n"
         f"旧版本：{last_version}\n"
         f"新版本：{version}\n\n"
-        f"详情页：{final_url}\n"
+        f"详情页：{APKMIRROR_APP_URL}\n"
     )
     if public_url:
         content += f"下载地址：{public_url}"
 
     send_serverchan(title, content)
     send_telegram(title, content)
-    save_state({"version": version, "url": final_url})
+    save_state({"version": version, "url": APKMIRROR_APP_URL})
     print("全部流程完成，通知已发送。")
 
 
