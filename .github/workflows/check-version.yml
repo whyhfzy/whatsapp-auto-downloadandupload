@@ -23,8 +23,8 @@ jobs:
       - name: 安装依赖
         run: pip install -r requirements.txt
 
-      - name: 安装 Playwright 浏览器内核
-        run: playwright install --with-deps chromium
+      - name: 安装 patchright 浏览器内核
+        run: patchright install --with-deps chromium
 
       - name: 运行版本检测脚本
         env:
@@ -49,3 +49,13 @@ jobs:
           git add last_version.json
           git diff --staged --quiet || git commit -m "chore: 更新 WhatsApp 版本记录"
           git push
+
+      - name: 上传下载失败诊断文件
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: download-failure
+          path: |
+            download-failure.png
+            download-failure.html
+          if-no-files-found: ignore
