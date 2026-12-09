@@ -113,7 +113,7 @@ def download_apk(detail_url):
       Turnstile 验证、再调 /ajax/app/.../download-url 取下载地址，
       然后触发 dw.uptodown.com 的文件下载）。
     """
-    from playwright.sync_api import sync_playwright
+    from patchright.sync_api import sync_playwright
 
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     file_path = os.path.join(DOWNLOAD_DIR, APK_FILENAME)
@@ -178,6 +178,20 @@ def download_apk(detail_url):
             download = download_info.value
             download.save_as(file_path)
         except Exception as e:
+            # 失败时留现场：截图 + 页面 HTML + 是否有 Turnstile iframe，
+            # 供 Actions artifacts 里查看到底卡在哪一步。
+            try:
+                page.screenshot(path="download-failure.png")
+                with open("download-failure.html", "w", encoding="utf-8") as f:
+                    f.write(page.content())
+                turnstile = any(
+                    "challenges.cloudflare.com" in (fr.url or "")
+                    for fr in page.frames
+                )
+                print(f"诊断：Turnstile iframe 是否存在: {turnstile}")
+                print(f"诊断：当前页面标题: {page.title()}")
+            except Exception as diag_e:
+                print(f"诊断信息收集失败: {diag_e}")
             raise RuntimeError(
                 "点击下载按钮后 180 秒内未开始下载，"
                 "可能是 Turnstile 验证未通过或下载页结构已变。"
