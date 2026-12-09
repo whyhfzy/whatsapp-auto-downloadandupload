@@ -8,22 +8,28 @@
 3. 和上次记录的版本号（存在 last_version.json 里）对比
 4. 如果不同：
    a. 用 Playwright 模拟浏览器，从下载页拿到真实 APK 文件，存为 whatsapp.apk
-   b. 上传到 Cloudflare R2 存储桶（会覆盖同名旧文件）
-   c. 通过 Server酱 / Telegram 发送通知
-   d. 更新记录
+   b. 删除 R2 里旧的 whatsapp.apk
+   c. 把新版 whatsapp.apk 上传到 R2（同名）
+   d. 通过 Server酱 / Telegram 发送通知（下载地址不变）
+   e. 更新记录
+
+注意：文件名固定为 whatsapp.apk，因为公开分享链接已经发布到别的网站，
+不能改名。R2 里的对象始终只有一个，上传即同名覆盖。
 """
 
-import requests
-from bs4 import BeautifulSoup
 import json
 import os
 import re
 import sys
+import time
+
+import requests
+from bs4 import BeautifulSoup
 
 SEARCH_URL = "https://cn.uptodown.com/android/search?query=whatsapp"
 STATE_FILE = "last_version.json"
 DOWNLOAD_DIR = "downloads"
-APK_FILENAME = "whatsapp.apk"
+APK_FILENAME = "whatsapp.apk"  # 固定名，公开分享链接就指这个文件
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -44,12 +50,15 @@ def get_whatsapp_detail_url():
         href = a.get("href", "")
         if not href:
             continue
+        # 详情页链接通常形如 https://whatsapp.en.uptodown.com/android
+        # 或 https://cn.uptodown.com/android/whatsapp
         if re.search(r"whatsapp[\w\-\.]*uptodown\.com", href) or re.search(
             r"/android/whatsapp(?:-messenger)?/?$", href
         ):
             scored.append(href)
 
     if scored:
+        # 去重，取第一个
         return scored[0]
 
     raise RuntimeError(
@@ -97,7 +106,7 @@ def save_state(data):
 def download_apk(detail_url):
     """
     用 Playwright 打开下载页，等倒计时结束后点击下载按钮，
-    抓到真实 APK 文件并存为 whatsapp.apk。
+    抓到真实 APK 文件并存为 whatsapp.apk（文件名固定，不用改名）。
     Uptodown 下载页地址通常是详情页地址 + /download。
     """
     from playwright.sync_api import sync_playwright
@@ -135,19 +144,17 @@ def download_apk(detail_url):
     return file_path
 
 
-def upload_to_r2(file_path):
-    """上传到 Cloudflare R2（S3 兼容协议），覆盖同名旧文件"""
+def get_r2_client():
+    """建一个 R2（S3 兼容）客户端，供上传、删除共用"""
     import boto3
     from botocore.config import Config
 
     account_id = os.environ["R2_ACCOUNT_ID"]
     access_key = os.environ["R2_ACCESS_KEY_ID"]
     secret_key = os.environ["R2_SECRET_ACCESS_KEY"]
-    bucket = os.environ["R2_BUCKET_NAME"]
 
     endpoint_url = f"https://{account_id}.r2.cloudflarestorage.com"
-
-    s3 = boto3.client(
+    return boto3.client(
         "s3",
         endpoint_url=endpoint_url,
         aws_access_key_id=access_key,
@@ -156,17 +163,47 @@ def upload_to_r2(file_path):
         config=Config(signature_version="s3v4"),
     )
 
-    s3.upload_file(
-        file_path,
-        bucket,
-        APK_FILENAME,
-        ExtraArgs={"ContentType": "application/vnd.android.package-archive"},
-    )
+
+def r2_bucket():
+    return os.environ["R2_BUCKET_NAME"]
+
+
+def upload_to_r2(file_path, object_key, retries=3):
+    """
+    上传到 Cloudflare R2（S3 兼容协议），同名覆盖。
+    上传失败会重试几次：旧版已经删了，上传失败会让公开链接 404，
+    所以这里多试几次再认输。
+    """
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            s3 = get_r2_client()
+            s3.upload_file(
+                file_path,
+                r2_bucket(),
+                object_key,
+                ExtraArgs={"ContentType": "application/vnd.android.package-archive"},
+            )
+            break
+        except Exception as e:
+            last_exc = e
+            print(f"上传 R2 失败（第 {attempt}/{retries} 次）: {e}")
+            if attempt < retries:
+                time.sleep(10)
+    else:
+        raise RuntimeError(f"上传 R2 多次重试后仍失败: {last_exc}")
 
     public_base = os.environ.get("R2_PUBLIC_URL")
     if public_base:
-        return public_base.rstrip("/") + "/" + APK_FILENAME
+        return public_base.rstrip("/") + "/" + object_key
     return None
+
+
+def delete_from_r2(object_key):
+    """删除 R2 里的单个对象（不存在也不报错，S3 删除是幂等的）"""
+    s3 = get_r2_client()
+    s3.delete_object(Bucket=r2_bucket(), Key=object_key)
+    print(f"已删除 R2 旧版本: {object_key}")
 
 
 def send_serverchan(title, content):
@@ -221,6 +258,8 @@ def main():
         print("版本未变化，无需通知。")
         return
 
+    # 1. 先下载新版 APK（文件名就是 whatsapp.apk，不用改名）
+    #    下载完成之前 R2 里还是旧版，公开链接正常可用。
     print("检测到新版本，开始下载 APK ...")
     try:
         apk_path = download_apk(final_url)
@@ -237,13 +276,24 @@ def main():
         send_telegram(title, content)
         sys.exit(1)
 
+    # 2. 删除 R2 里的旧版 whatsapp.apk
+    #    下载已完成才删：公开链接只断开删除到上传成功之间的几秒，
+    #    而不是下载全程的几分钟。
+    print("开始删除 R2 里的旧版本 ...")
+    try:
+        delete_from_r2(APK_FILENAME)
+    except Exception as e:
+        # 删失败也继续：下一步同名上传会直接覆盖旧版，最终状态一样
+        print(f"删除旧版本失败（继续上传覆盖）: {e}")
+
+    # 3. 上传新版到 R2（同名 whatsapp.apk，公开链接不变）
     print("开始上传到 Cloudflare R2 ...")
     try:
-        public_url = upload_to_r2(apk_path)
+        public_url = upload_to_r2(apk_path, APK_FILENAME)
         print(f"上传完成。公开访问地址: {public_url or '(未配置 R2_PUBLIC_URL，仅上传到桶内)'}")
     except Exception as e:
         print(f"上传到 R2 失败: {e}")
-        title = "WhatsApp 有新版本（下载成功但上传 R2 失败）"
+        title = "WhatsApp 有新版本（旧版已删但上传 R2 失败，公开链接暂时失效）"
         content = (
             f"新版本：{version}\n旧版本：{last_version}\n\n"
             f"上传 R2 出错：{e}\n\n"
@@ -253,6 +303,7 @@ def main():
         send_telegram(title, content)
         sys.exit(1)
 
+    # 4. 发通知（下载地址固定不变）
     title = "WhatsApp 有新版本啦"
     content = (
         f"检测到 WhatsApp 版本更新\n\n"
