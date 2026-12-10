@@ -180,14 +180,33 @@ def test_browser():
 
 
 def read_apk_version(apk_path):
-    """从 APK 的 AndroidManifest.xml 文本池里找 versionName（尽力而为）。"""
+    """从 APK 的 AndroidManifest.xml 文本池里找 versionName。
+    二进制 XML 的字符串池默认是 UTF-16LE 编码，ASCII 正则直接搜原始字
+    节永远匹配不到（字符间夹着 \\x00），须先按 UTF-16LE 解码再找；
+    再试 UTF-8 与原始字节 ASCII 作兜底。
+    """
     try:
         import zipfile
         with zipfile.ZipFile(apk_path) as z:
             data = z.read("AndroidManifest.xml")
-        # 二进制 XML 的字符串池里通常有版本串；找形如 2.26.48.75 的串
-        texts = re.findall(rb"2\.\d+\.\d+(?:\.\d+)?", data)
-        vers = sorted(set(t.decode() for t in texts))
+        candidates = set()
+        # UTF-16LE：二进制 XML 字符串池的默认编码
+        try:
+            text = data.decode("utf-16-le", errors="ignore")
+            candidates.update(re.findall(r"2\.\d+\.\d+(?:\.\d+)?", text))
+        except Exception:
+            pass
+        # UTF-8：少数 APK 用 UTF-8 字符串池
+        try:
+            text = data.decode("utf-8", errors="ignore")
+            candidates.update(re.findall(r"2\.\d+\.\d+(?:\.\d+)?", text))
+        except Exception:
+            pass
+        # 原始字节 ASCII：兜底
+        candidates.update(
+            t.decode() for t in re.findall(rb"2\.\d+\.\d+(?:\.\d+)?", data)
+        )
+        vers = sorted(candidates)
         return vers[-1] if vers else None
     except Exception:
         return None
