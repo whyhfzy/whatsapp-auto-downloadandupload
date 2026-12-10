@@ -1,0 +1,35 @@
+name: Probe WhatsApp Official Download
+
+# 一次性探针：测 WhatsApp 官网直链能不能走住宅代理下载。
+# 只手动触发，不定时跑；不碰 R2、不改 last_version.json、不发通知。
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 安装 patchright 浏览器内核
+        run: patchright install --with-deps chromium
+
+      - name: 探测官网直链（住宅代理）
+        env:
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
+          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
+          HEADLESS: "0"
+        run: xvfb-run -a python -u probe_official.py
