@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+探测：WhatsApp 官网直链能不能走住宅代理下载（一次性探针，不改任何状态）。
+背景：APKMirror 在 GitHub Actions 里被 Cloudflare 检查卡住（Run #7/#8 均
+4 分钟失败），用户提议换官网直链。本探针只回答一个问题：走仓库 Secrets
+里的住宅代理，能不能从官网拿到 APK。
+
+官网直链：https://www.whatsapp.com/android/current/WhatsApp.apk
+（机房 IP 直接 curl 会返回 400，见 2026-12-10 实测；本探针走住宅代理再试）
+
+测三项（按由简到繁）：
+  A. requests HEAD：只取响应头，看状态码与 Content-Length/ETag/Last-Modified。
+     200/206 且 Content-Type 是安装包 → 简单 HTTP 路径可用。
+  B. requests Range GET（前 1MB）：确认真的能拉到文件体，不只是响应头通。
+  C. patchright 浏览器打开直链：若 A/B 因非浏览器 TLS 指纹被挡，
+     浏览器仍可能通过；同时打开 /download 页看是否加载、是否显示版本号。
+
+不碰 R2、不改 last_version.json、不发任何通知。只打印结论。
+退出码：0 = 官网可用（任一路径拿到 APK 响应）；1 = 均不可用。
+"""
+
+import os
+import re
+import sys
+import time
+from urllib.parse import quote
+
+import requests
+
+APK_URL = "https://www.whatsapp.com/android/current/WhatsApp.apk"
+DOWNLOAD_PAGE = "https://www.whatsapp.com/download"
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+}
+
+
+def build_requests_proxies():
+    """从环境变量拼 requests 用的代理（含认证，须 URL 编码防特殊字符）。"""
+    server = os.environ.get("PROXY_SERVER")
+    if not server:
+        return None
+    user = os.environ.get("PROXY_USERNAME") or ""
+    pw = os.environ.get("PROXY_PASSWORD") or ""
+    if user:
+        # server 形如 http://host:port，插入 user:pass@
+        scheme, rest = server.split("://", 1)
+        auth = f"{quote(user)}:{quote(pw)}@"
+        proxy_url = f"{scheme}://{auth}{rest}"
+    else:
+        proxy_url = server
+    return {"http": proxy_url, "https": proxy_url}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def test_head(proxies):
+    """A. HEAD 取响应头。"""
+    log("[A] requests HEAD " + APK_URL)
+    try:
+        r = requests.head(APK_URL, headers=HEADERS, proxies=proxies,
+                          timeout=30, allow_redirects=True)
+        log(f"[A] 状态码: {r.status_code}，最终 URL: {r.url}")
+        for k in ("Content-Type", "Content-Length", "ETag",
+                  "Last-Modified", "Content-Disposition"):
+            if k in r.headers:
+                log(f"[A] {k}: {r.headers[k]}")
+        ok = r.status_code in (200, 206) and (
+            "android" in r.headers.get("Content-Type", "").lower()
+            or "octet-stream" in r.headers.get("Content-Type", "").lower()
+            or r.headers.get("Content-Length", "0").isdigit()
+            and int(r.headers.get("Content-Length", "0")) > 50_000_000
+        )
+        log(f"[A] 结论: {'可用' if ok else '不可用'}")
+        return ok
+    except Exception as e:
+        log(f"[A] 请求异常: {e}")
+        return False
+
+
+def test_range_get(proxies):
+    """B. Range GET 前 1MB，确认能拉到文件体。"""
+    log("[B] requests Range GET 前 1MB")
+    try:
+        r = requests.get(
+            APK_URL, headers={**HEADERS, "Range": "bytes=0-1048575"},
+            proxies=proxies, timeout=60, allow_redirects=True)
+        log(f"[B] 状态码: {r.status_code}，拿到字节数: {len(r.content)}")
+        log(f"[B] Content-Type: {r.headers.get('Content-Type')}")
+        log(f"[B] Content-Range: {r.headers.get('Content-Range')}")
+        ok = r.status_code in (200, 206) and len(r.content) > 500_000
+        log(f"[B] 结论: {'可用' if ok else '不可用'}")
+        return ok
+    except Exception as e:
+        log(f"[B] 请求异常: {e}")
+        return False
+
+
+def test_browser():
+    """C. patchright 浏览器打开直链与下载页（与主脚本同一代理配置）。"""
+    log("[C] patchright 浏览器打开官网直链与下载页")
+    proxy_server = os.environ.get("PROXY_SERVER")
+    proxy = None
+    if proxy_server:
+        proxy = {"server": proxy_server}
+        if os.environ.get("PROXY_USERNAME"):
+            proxy["username"] = os.environ["PROXY_USERNAME"]
+        if os.environ.get("PROXY_PASSWORD"):
+            proxy["password"] = os.environ["PROXY_PASSWORD"]
+    headless = os.environ.get("HEADLESS", "1") not in ("0", "false", "False")
+    from patchright.sync_api import sync_playwright
+
+    ok_apk = False
+    ok_page = False
+    with sync_playwright() as p:
+        kw = {"headless": headless}
+        if proxy:
+            kw["proxy"] = proxy
+            log(f"[C] 浏览器代理: {proxy['server']}")
+        browser = p.chromium.launch(**kw)
+        ctx = browser.new_context(user_agent=HEADERS["User-Agent"],
+                                  accept_downloads=True)
+        page = ctx.new_page()
+        try:
+            # 直链：看响应状态与类型
+            try:
+                resp = page.goto(APK_URL, timeout=90000,
+                                 wait_until="domcontentloaded")
+                st = resp.status if resp else None
+                ct = resp.headers.get("content-type") if resp else None
+                cl = resp.headers.get("content-length") if resp else None
+                log(f"[C] 直链响应: status={st} content-type={ct} "
+                    f"content-length={cl} 最终URL={page.url[:120]}")
+                ok_apk = st in (200, 206) and (
+                    (ct or "").lower().find("android") >= 0
+                    or (ct or "").lower().find("octet-stream") >= 0)
+            except Exception as e:
+                log(f"[C] 直链打开异常: {e}")
+            # 下载页：是否加载、是否显示版本号
+            try:
+                resp = page.goto(DOWNLOAD_PAGE, timeout=90000,
+                                 wait_until="domcontentloaded")
+                page.wait_for_timeout(5000)
+                st = resp.status if resp else None
+                text = page.content()
+                vers = sorted(set(re.findall(r"2\.\d+\.\d+(?:\.\d+)?", text)))
+                log(f"[C] 下载页响应: status={st} 标题={page.title()!r}")
+                log(f"[C] 页面内版本号: {vers[:5] if vers else '未找到'}")
+                ok_page = st == 200 and "whatsapp" in (page.title() or "").lower()
+            except Exception as e:
+                log(f"[C] 下载页打开异常: {e}")
+        finally:
+            browser.close()
+    log(f"[C] 结论: 直链{'可用' if ok_apk else '不可用'}，"
+        f"下载页{'可加载' if ok_page else '不可加载'}")
+    return ok_apk, ok_page
+
+
+def main():
+    t0 = time.time()
+    proxies = build_requests_proxies()
+    log(f"代理: {'已配置（住宅代理）' if proxies else '未配置，直连'}")
+    a = test_head(proxies)
+    b = test_range_get(proxies) if True else False
+    c_apk, c_page = test_browser()
+
+    log("=" * 40)
+    log(f"汇总：requests HEAD={'可用' if a else '不可用'}；"
+        f"Range GET={'可用' if b else '不可用'}；"
+        f"浏览器直链={'可用' if c_apk else '不可用'}；"
+        f"浏览器下载页={'可加载' if c_page else '不可加载'}")
+    usable = a or b or c_apk
+    if usable:
+        log("结论：官网直链可用，可以把下载源切到官网。")
+        log("注意：官网页不直接显示版本号，切过去后需用 HEAD 的 "
+            "ETag/Last-Modified/Content-Length 判断文件是否变化，"
+            "或下完 APK 后从文件里读 versionName。")
+    else:
+        log("结论：官网直链不可用（住宅代理也被挡，或需浏览器外的手段），"
+            "继续用 APKMirror，等其 IP 限流冷却。")
+    log(f"总耗时: {time.time() - t0:.1f} 秒")
+    sys.exit(0 if usable else 1)
+
+
+if __name__ == "__main__":
+    main()
