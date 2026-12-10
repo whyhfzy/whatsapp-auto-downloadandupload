@@ -43,6 +43,9 @@ jobs:
         run: xvfb-run -a python check_whatsapp_version.py
 
       - name: 提交更新后的版本记录
+        # 检测失败时脚本 exit 1，默认后续步骤不跑，last_version.json 里
+        # 的 version_check_failures 计数就丢了；加 if: always() 让计数能提交回仓库
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
