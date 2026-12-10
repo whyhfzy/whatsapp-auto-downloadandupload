@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-监测 WhatsApp 版本更新并自动下载上传到 R2（混合方案，2026-12-10 起）：
-版本检测走 APKMirror，下载走官网直链。
-逻辑：
-1. 用 patchright 浏览器打开 APKMirror 的 WhatsApp 应用页，
-   从 "About WhatsApp X.Y.Z" 取最新稳定版（便宜的页面检查，只做触发）
-2. 和上次记录的版本号（存在 last_version.json 里）对比
-3. 如果不同：
-   a. 在同一浏览器会话里打开官网直链
-      https://www.whatsapp.com/android/current/WhatsApp.apk
-      下载真实 APK，存为 whatsapp.apk
-   b. 从下载的 APK 里读 versionName，须与检测到的版本一致才继续
-      （不一致则报错退出、不上传，防止传错版本）
-   c. 删除 R2 里旧的 whatsapp.apk
-   d. 把新版 whatsapp.apk 上传到 R2（同名）
-   e. 通过 Server酱 / Telegram 发送通知（下载地址不变）
-   f. 更新记录
+每 4 天从 WhatsApp 官网直链下载最新 APK 并直接覆盖 R2（2026-12-10 起）：
+不再做版本检测、不比对版本号——每轮运行就是下载、上传、通知、更新记录。
+流程：
+1. 用 patchright 浏览器+住宅代理打开官网直链
+   https://www.whatsapp.com/android/current/WhatsApp.apk
+   下载真实 APK，存为 whatsapp.apk
+2. 从下载的 APK 里读 versionName（只用于通知和记录，不做跳过判断）
+3. 删除 R2 里旧的 whatsapp.apk
+4. 把新 APK 上传到 R2（同名 whatsapp.apk，公开链接不变）
+5. 通过 Server酱 / Telegram 发送通知：
+   版本变了 → "WhatsApp 有新版本啦"；版本没变 → "WhatsApp 已重新上传到 R2（版本未变）"
+6. 更新 last_version.json（version=解析出的版本，url=官网直链）
 
-为什么混合：APKMirror 的版本页能读、下载流被 Cloudflare 卡住
-（Run #7/#8 均失败）；官网直链经浏览器+住宅代理可下载
-（探针 Run #3 成功，161.00 MB），但官网页不显示版本号，
-requests HEAD/Range 均返回 400，只有浏览器能下。
-全切官网意味着每小时完整下一次 161MB 来验版本（约 116GB/月），
-混合只在版本号真的变了才下一次，省流量。
+为什么改成这样：APKMirror 的版本检测被 Cloudflare 持续拦截
+（Run #7/#8/#10 均失败），官网直链经浏览器+住宅代理可下载
+（探针 Run #4 成功，161.00 MB，版本 2.26.48.79），官网页不显示
+版本号、requests HEAD/Range 均返回 400，只有浏览器能下。
+既然官网能下，就不跟 APKMirror 纠缠了；每 4 天下一次 161MB
+（约 1.2GB/月），流量可接受，版本变没变都覆盖，保证 R2 里的
+永远是官网最新包。
 
 官网下载关键写法（探针 Run #3 已验证）：
 必须用 page.expect_download() 包住 page.goto()，且在 with 块内就地
@@ -33,12 +30,6 @@ requests HEAD/Range 均返回 400，只有浏览器能下。
 APK 版本解析：AndroidManifest.xml 是二进制 XML，字符串池默认
 UTF-16LE 编码，ASCII 正则直接搜原始字节匹配不到，须先按 UTF-16LE
 解码再找（再试 UTF-8 与原始字节 ASCII 兜底），见 read_apk_versions()。
-
-兜底：如果 APKMirror 版本检测连续失败 3 次，改从官网下载一次 APK、
-解析版本来判断（161MB 一次，不是每小时）。连续失败次数记在
-last_version.json 的 version_check_failures 字段里（随该文件一起
-提交回仓库才持久；工作流的提交步骤须加 if: always()，否则脚本
-exit 1 时提交步骤不跑、计数丢了）。
 
 注意：文件名固定为 whatsapp.apk，因为公开分享链接已经发布到别的网站，
 不能改名。R2 里的对象始终只有一个，上传即同名覆盖。
@@ -52,13 +43,10 @@ import time
 
 import requests
 
-APKMIRROR_APP_URL = "https://www.apkmirror.com/apk/whatsapp-inc/whatsapp-messenger/"
 OFFICIAL_APK_URL = "https://www.whatsapp.com/android/current/WhatsApp.apk"
 STATE_FILE = "last_version.json"
 DOWNLOAD_DIR = "downloads"
 APK_FILENAME = "whatsapp.apk"  # 固定名，公开分享链接就指这个文件
-# APKMirror 版本检测连续失败达到该次数，改从官网下载一次 APK 来验版本
-MAX_VERSION_CHECK_FAILURES = 3
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -82,42 +70,6 @@ def save_state(data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def wait_for_real_page(page, timeout=60):
-    """等 Cloudflare 检查通过：标题不再是 'Just a moment...'。"""
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        title = (page.title() or "").lower()
-        if "just a moment" not in title and "attention required" not in title:
-            return True
-        page.wait_for_timeout(3000)
-    return False
-
-
-def goto_with_cf_retry(page, url, tries=3, wait_each=60):
-    """打开页面并等 Cloudflare 通过；卡住就刷新重试（换个新的验证）。"""
-    for attempt in range(1, tries + 1):
-        page.goto(url, timeout=90000, wait_until="domcontentloaded")
-        if wait_for_real_page(page, wait_each):
-            return
-        print(f"Cloudflare 检查未通过（第 {attempt}/{tries} 次），刷新重试 ...")
-        page.wait_for_timeout(2000)
-    raise RuntimeError(f"打开 {url} 后 {tries} 次均未通过 Cloudflare 检查。")
-
-
-def get_latest_version(page):
-    """在 APKMirror 应用页取最新稳定版（About WhatsApp X）。"""
-    goto_with_cf_retry(page, APKMIRROR_APP_URL)
-    page.wait_for_timeout(5000)
-    text = page.content()
-    m = re.search(r"About WhatsApp\s+(\d+\.\d+\.\d+(?:\.\d+)?)", text)
-    if not m:
-        raise RuntimeError(
-            "未在 APKMirror 应用页找到 'About WhatsApp X' 版本号，"
-            "页面结构可能已发生变化。"
-        )
-    return m.group(1)
-
-
 def read_apk_versions(apk_path):
     """
     从 APK 的 AndroidManifest.xml 里找出所有候选 versionName。
@@ -125,7 +77,7 @@ def read_apk_versions(apk_path):
     节永远匹配不到（字符间夹着 \\x00），须先按 UTF-16LE 解码再找；
     再试 UTF-8 与原始字节 ASCII 作兜底。
     （与 probe_official.py 的 read_apk_version() 同一解码逻辑，
-    这里返回全部候选，调用方再与检测到的版本比对。）
+    这里返回全部候选；read_apk_version() 取排序最大的一个作当前版本。）
     返回去重后的版本号列表（排序后）。
     """
     import zipfile
@@ -297,7 +249,7 @@ def send_telegram(title, content):
 
 def main():
     # 代理（可选）：GitHub Actions 的机房 IP + 自动化浏览器容易被
-    # Cloudflare 认成机器人。走住宅代理可大幅降低被拦截概率。
+    # 官网/Cloudflare 认成机器人。走住宅代理可大幅降低被拦截概率。
     # 在仓库 Secrets 里配 PROXY_SERVER / PROXY_USERNAME / PROXY_PASSWORD，
     # 不配则直连（保持原行为）。
     proxy = None
@@ -319,8 +271,6 @@ def main():
 
     state = load_last_state()
     last_version = state.get("version")
-    # APKMirror 版本检测连续失败次数（存在 last_version.json 里，随文件提交才持久）
-    failures = state.get("version_check_failures", 0)
 
     with sync_playwright() as p:
         launch_kwargs = {"headless": headless}
@@ -332,152 +282,46 @@ def main():
             user_agent=HEADERS["User-Agent"], accept_downloads=True
         )
         page = context.new_page()
-        apk_path = None  # 兜底路径会先把 APK 下好，后面直接用，不再重复下载
-        version = None
         try:
+            # 1. 直接从官网下载 APK（不检测版本、不比对）
+            print("开始从官网下载 APK ...")
             try:
-                version = get_latest_version(page)
-                # 检测成功：连续失败计数清零（下面各出口保存状态时写回）
-                failures = 0
+                apk_path = download_apk_official(page)
             except Exception as e:
-                failures = failures + 1
-                # 先把计数存下来（工作流提交步骤加了 if: always()，exit 1 也会提交）
-                save_state({"version": last_version, "url": APKMIRROR_APP_URL,
-                            "version_check_failures": failures})
-                if failures < MAX_VERSION_CHECK_FAILURES:
-                    print(f"抓取失败（连续第 {failures} 次）: {e}")
-                    # 版本检测失败也要发通知，否则静默退出、用户收不到任何提醒
-                    #（Run #7 就是这样丢的：Cloudflare 检查 3 次重试未过，无通知）
-                    title = "WhatsApp 版本检测失败（自动重试中）"
-                    content = (
-                        f"上次记录版本：{last_version}\n\n"
-                        f"检测出错：{e}\n\n"
-                        f"连续失败 {failures} 次；连续失败 {MAX_VERSION_CHECK_FAILURES} 次后"
-                        f"将直接从官网下载一次 APK 来验版本。\n\n"
-                        f"每小时会自动再试一次；老仓库 toptizinet 的通知渠道仍在跑，"
-                        f"新版本出来不会漏。详情页：{APKMIRROR_APP_URL}"
-                    )
-                    send_serverchan(title, content)
-                    send_telegram(title, content)
-                    browser.close()
-                    sys.exit(1)
-
-                # 连续失败达到阈值：官网下载兜底（161MB 一次，不是每小时）
-                print(f"APKMirror 版本检测连续失败 {failures} 次，"
-                      f"改从官网下载一次 APK 来验版本 ...")
+                print(f"下载 APK 失败: {e}")
+                # 失败时留现场：截图 + 页面 HTML，供 Actions artifacts 查看
                 try:
-                    apk_path = download_apk_official(page)
-                except Exception as de:
-                    print(f"兜底下载官网 APK 失败: {de}")
-                    try:
-                        page.screenshot(path="download-failure.png")
-                        with open("download-failure.html", "w", encoding="utf-8") as f:
-                            f.write(page.content())
-                        print(f"诊断：当前页面标题: {page.title()}")
-                        print(f"诊断：当前 URL: {page.url}")
-                    except Exception as diag_e:
-                        print(f"诊断信息收集失败: {diag_e}")
-                    title = "WhatsApp 版本检测失败（APKMirror 与官网兜底均失败）"
-                    content = (
-                        f"上次记录版本：{last_version}\n\n"
-                        f"APKMirror 检测出错：{e}\n"
-                        f"官网兜底下载出错：{de}\n\n"
-                        f"每小时会自动再试一次；老仓库 toptizinet 的通知渠道仍在跑，"
-                        f"新版本出来不会漏。详情页：{APKMIRROR_APP_URL}"
-                    )
-                    send_serverchan(title, content)
-                    send_telegram(title, content)
-                    browser.close()
-                    sys.exit(1)
-                candidates = read_apk_versions(apk_path)
-                print(f"官网 APK 内候选版本号: {candidates}")
-                apk_version = candidates[-1] if candidates else None
-                if not apk_version:
-                    title = "WhatsApp 版本检测失败（官网 APK 读不出版本号）"
-                    content = (
-                        f"上次记录版本：{last_version}\n\n"
-                        f"APKMirror 连续失败 {failures} 次后走官网兜底，"
-                        f"APK 已下载但读不出版本号，未上传。\n\n"
-                        f"详情页：{APKMIRROR_APP_URL}"
-                    )
-                    send_serverchan(title, content)
-                    send_telegram(title, content)
-                    browser.close()
-                    sys.exit(1)
-                version = apk_version
-                print(f"兜底验出官网 APK 版本: {version}（上次记录: {last_version}）")
-
-            print(f"当前检测到版本: {version}（上次记录: {last_version}）")
-
-            if last_version is None:
-                save_state({"version": version, "url": APKMIRROR_APP_URL,
-                            "version_check_failures": 0})
-                print("首次运行，已记录版本号，不发送通知，不下载。")
-                browser.close()
-                return
-
-            if version == last_version:
-                print("版本未变化，无需通知。")
-                # 兜底路径已经下了一个 APK（仅用于验版本），删掉本地文件
-                if apk_path and os.path.exists(apk_path):
-                    os.remove(apk_path)
-                save_state({"version": version, "url": APKMIRROR_APP_URL,
-                            "version_check_failures": 0})
-                browser.close()
-                return
-
-            # 1. 下载新版 APK（兜底已下好的直接用，不再重复下载）
-            if apk_path is None:
-                print("检测到新版本，开始从官网下载 APK ...")
-                try:
-                    apk_path = download_apk_official(page)
-                except Exception as e:
-                    print(f"下载 APK 失败: {e}")
-                    # 失败时留现场：截图 + 页面 HTML，供 Actions artifacts 查看
-                    try:
-                        page.screenshot(path="download-failure.png")
-                        with open("download-failure.html", "w", encoding="utf-8") as f:
-                            f.write(page.content())
-                        print(f"诊断：当前页面标题: {page.title()}")
-                        print(f"诊断：当前 URL: {page.url}")
-                    except Exception as diag_e:
-                        print(f"诊断信息收集失败: {diag_e}")
-                    title = "WhatsApp 有新版本（自动下载失败，需手动处理）"
-                    content = (
-                        f"新版本：{version}\n旧版本：{last_version}\n\n"
-                        f"自动下载出错：{e}\n\n"
-                        f"详情页：{APKMIRROR_APP_URL}"
-                    )
-                    send_serverchan(title, content)
-                    send_telegram(title, content)
-                    # 检测本身成功了，计数清零后保存，避免下次误触发兜底
-                    save_state({"version": last_version, "url": APKMIRROR_APP_URL,
-                                "version_check_failures": 0})
-                    browser.close()
-                    sys.exit(1)
-            else:
-                print("兜底已下载好官网 APK，直接使用。")
-
-            # 2. 校验 APK 内版本号与检测到的版本一致，不一致不上传
-            candidates = read_apk_versions(apk_path)
-            print(f"APK 内候选版本号: {candidates}")
-            if version not in candidates:
-                print(f"APK 内版本号与检测到的版本不一致：检测={version}，APK 内={candidates}")
-                title = "WhatsApp 有新版本（下载的 APK 版本不符，未上传）"
+                    page.screenshot(path="download-failure.png")
+                    with open("download-failure.html", "w", encoding="utf-8") as f:
+                        f.write(page.content())
+                    print(f"诊断：当前页面标题: {page.title()}")
+                    print(f"诊断：当前 URL: {page.url}")
+                except Exception as diag_e:
+                    print(f"诊断信息收集失败: {diag_e}")
+                title = "WhatsApp 自动下载失败"
                 content = (
-                    f"检测到新版本：{version}\n旧版本：{last_version}\n\n"
-                    f"官网 APK 内读出的版本号：{candidates}，"
-                    f"与检测到的版本不一致，未上传到 R2，等下次重试。\n\n"
-                    f"详情页：{APKMIRROR_APP_URL}"
+                    f"上次记录版本：{last_version}\n\n"
+                    f"官网直链下载出错：{e}\n\n"
+                    f"未上传到 R2，R2 里仍是旧版；4 天后自动再试一次。\n\n"
+                    f"官网直链：{OFFICIAL_APK_URL}"
                 )
                 send_serverchan(title, content)
                 send_telegram(title, content)
-                # 检测本身成功了，计数清零后保存，避免下次误触发兜底
-                save_state({"version": last_version, "url": APKMIRROR_APP_URL,
-                            "version_check_failures": 0})
-                browser.close()
                 sys.exit(1)
-            print(f"APK 版本校验通过：{version}")
+
+            # 2. 解析 APK 内版本号（只用于通知和记录，不做跳过判断）
+            version = read_apk_version(apk_path)
+            print(f"APK 内版本号: {version}")
+            if not version:
+                title = "WhatsApp 自动下载失败"
+                content = (
+                    f"上次记录版本：{last_version}\n\n"
+                    f"官网 APK 已下载但读不出版本号，未上传到 R2。\n\n"
+                    f"官网直链：{OFFICIAL_APK_URL}"
+                )
+                send_serverchan(title, content)
+                send_telegram(title, content)
+                sys.exit(1)
         finally:
             browser.close()
 
@@ -496,31 +340,49 @@ def main():
         print(f"上传完成。公开访问地址: {public_url or '(未配置 R2_PUBLIC_URL，仅上传到桶内)'}")
     except Exception as e:
         print(f"上传到 R2 失败: {e}")
-        title = "WhatsApp 有新版本（旧版已删但上传 R2 失败，公开链接暂时失效）"
+        title = "WhatsApp 自动上传 R2 失败"
         content = (
-            f"新版本：{version}\n旧版本：{last_version}\n\n"
+            f"当前版本：{version}\n旧版本：{last_version}\n\n"
             f"上传 R2 出错：{e}\n\n"
-            f"详情页：{APKMIRROR_APP_URL}"
+            f"旧版已删，公开链接暂时失效；4 天后自动再试一次。\n\n"
+            f"官网直链：{OFFICIAL_APK_URL}"
         )
         send_serverchan(title, content)
         send_telegram(title, content)
         sys.exit(1)
 
     # 5. 发通知（下载地址固定不变）
-    title = "WhatsApp 有新版本啦"
-    content = (
-        f"检测到 WhatsApp 版本更新\n\n"
-        f"旧版本：{last_version}\n"
-        f"新版本：{version}\n\n"
-        f"详情页：{APKMIRROR_APP_URL}\n"
-    )
+    if last_version is None:
+        # 首次运行：没有旧版本可比，按"有新版本"发
+        title = "WhatsApp 有新版本啦"
+        content = (
+            f"首次自动下载并上传到 R2\n\n"
+            f"当前版本：{version}\n\n"
+            f"官网直链：{OFFICIAL_APK_URL}\n"
+        )
+    elif version != last_version:
+        title = "WhatsApp 有新版本啦"
+        content = (
+            f"检测到 WhatsApp 版本更新\n\n"
+            f"旧版本：{last_version}\n"
+            f"新版本：{version}\n\n"
+            f"官网直链：{OFFICIAL_APK_URL}\n"
+        )
+    else:
+        title = "WhatsApp 已重新上传到 R2（版本未变）"
+        content = (
+            f"本次从官网重新下载并上传，版本未变\n\n"
+            f"当前版本：{version}\n\n"
+            f"官网直链：{OFFICIAL_APK_URL}\n"
+        )
     if public_url:
         content += f"下载地址：{public_url}"
 
     send_serverchan(title, content)
     send_telegram(title, content)
-    save_state({"version": version, "url": APKMIRROR_APP_URL,
-                "version_check_failures": 0})
+
+    # 6. 更新记录（version=解析出的版本，url=官网直链，不再存失败计数）
+    save_state({"version": version, "url": OFFICIAL_APK_URL})
     print("全部流程完成，通知已发送。")
 
 
