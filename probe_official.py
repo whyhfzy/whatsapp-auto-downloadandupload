@@ -102,7 +102,11 @@ def test_range_get(proxies):
 
 
 def test_browser():
-    """C. patchright 浏览器打开直链与下载页（与主脚本同一代理配置）。"""
+    """C. patchright 浏览器打开直链与下载页（与主脚本同一代理配置）。
+    注意：直链返回的是安装包下载，浏览器会触发下载而非加载页面，
+    必须用 page.expect_download() 包住 goto 来捕获，否则 goto 会抛
+    "Download is starting" 异常——那其实是下载已开始的信号，不是失败。
+    """
     log("[C] patchright 浏览器打开官网直链与下载页")
     proxy_server = os.environ.get("PROXY_SERVER")
     proxy = None
@@ -127,20 +131,24 @@ def test_browser():
                                   accept_downloads=True)
         page = ctx.new_page()
         try:
-            # 直链：看响应状态与类型
+            # 直链：用 expect_download 捕获下载，确认真的能拿到安装包
             try:
-                resp = page.goto(APK_URL, timeout=90000,
-                                 wait_until="domcontentloaded")
-                st = resp.status if resp else None
-                ct = resp.headers.get("content-type") if resp else None
-                cl = resp.headers.get("content-length") if resp else None
-                log(f"[C] 直链响应: status={st} content-type={ct} "
-                    f"content-length={cl} 最终URL={page.url[:120]}")
-                ok_apk = st in (200, 206) and (
-                    (ct or "").lower().find("android") >= 0
-                    or (ct or "").lower().find("octet-stream") >= 0)
+                with page.expect_download(timeout=300000) as dl_info:
+                    page.goto(APK_URL, timeout=90000)
+                dl = dl_info.value
+                log(f"[C] 下载已触发，文件名: {dl.suggested_filename}，"
+                    f"来源: {dl.url[:120]}")
+                tmp_path = "probe_official.apk"
+                dl.save_as(tmp_path)
+                import os as _os
+                size_mb = _os.path.getsize(tmp_path) / 1024 / 1024
+                log(f"[C] 下载完成: {tmp_path}（{size_mb:.2f} MB）")
+                ok_apk = size_mb > 50
+                # 尝试从 APK 里读版本号（zip 里的 AndroidManifest.xml 文本池）
+                ver = read_apk_version(tmp_path)
+                log(f"[C] APK 内版本号: {ver if ver else '未能读出'}")
             except Exception as e:
-                log(f"[C] 直链打开异常: {e}")
+                log(f"[C] 直链下载异常: {e}")
             # 下载页：是否加载、是否显示版本号
             try:
                 resp = page.goto(DOWNLOAD_PAGE, timeout=90000,
@@ -159,6 +167,20 @@ def test_browser():
     log(f"[C] 结论: 直链{'可用' if ok_apk else '不可用'}，"
         f"下载页{'可加载' if ok_page else '不可加载'}")
     return ok_apk, ok_page
+
+
+def read_apk_version(apk_path):
+    """从 APK 的 AndroidManifest.xml 文本池里找 versionName（尽力而为）。"""
+    try:
+        import zipfile
+        with zipfile.ZipFile(apk_path) as z:
+            data = z.read("AndroidManifest.xml")
+        # 二进制 XML 的字符串池里通常有版本串；找形如 2.26.48.75 的串
+        texts = re.findall(rb"2\.\d+\.\d+(?:\.\d+)?", data)
+        vers = sorted(set(t.decode() for t in texts))
+        return vers[-1] if vers else None
+    except Exception:
+        return None
 
 
 def main():
