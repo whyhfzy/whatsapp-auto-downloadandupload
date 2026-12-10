@@ -2,7 +2,7 @@ name: Check WhatsApp Version
 
 on:
   schedule:
-    - cron: '0 * * * *'   # 每小时整点检查一次，可自行调整
+    - cron: '0 0 */4 * *'   # 每 4 天 UTC 午夜运行一次（北京时间 08:00），每月 1、5、9、13、17、21、25、29 日
   workflow_dispatch: {}    # 允许在 Actions 页面手动点击运行，方便测试
 
 permissions:
@@ -43,8 +43,8 @@ jobs:
         run: xvfb-run -a python check_whatsapp_version.py
 
       - name: 提交更新后的版本记录
-        # 检测失败时脚本 exit 1，默认后续步骤不跑，last_version.json 里
-        # 的 version_check_failures 计数就丢了；加 if: always() 让计数能提交回仓库
+        # 脚本失败 exit 1 时默认后续步骤不跑；加 if: always() 让版本记录
+        # 有更新时仍能提交回仓库（混合方案时为保失败计数而加，现保留，无害）
         if: always()
         run: |
           git config user.name "github-actions[bot]"
