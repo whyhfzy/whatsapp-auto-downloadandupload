@@ -131,24 +131,34 @@ def test_browser():
                                   accept_downloads=True)
         page = ctx.new_page()
         try:
-            # 直链：用 expect_download 捕获下载，确认真的能拿到安装包
+            # 直链：用 expect_download 捕获下载。goto 会因下载开始而抛
+            # "Download is starting"，必须在 with 块内就地接住该异常，
+            # 否则异常越过 with 块、dl_info.value 读不到，下载对象被丢弃
+            #（Run #2 就是这么丢的）。接住后 with 块正常退出，
+            # 再读 dl_info.value 拿下载对象。
+            dl = None
             try:
                 with page.expect_download(timeout=300000) as dl_info:
-                    page.goto(APK_URL, timeout=90000)
+                    try:
+                        page.goto(APK_URL, timeout=90000)
+                    except Exception as e:
+                        log(f"[C] goto 抛错（下载开始的信号）: {e}")
                 dl = dl_info.value
+            except Exception as e:
+                log(f"[C] 捕获下载失败: {e}")
+            if dl is not None:
                 log(f"[C] 下载已触发，文件名: {dl.suggested_filename}，"
                     f"来源: {dl.url[:120]}")
                 tmp_path = "probe_official.apk"
                 dl.save_as(tmp_path)
-                import os as _os
-                size_mb = _os.path.getsize(tmp_path) / 1024 / 1024
+                size_mb = os.path.getsize(tmp_path) / 1024 / 1024
                 log(f"[C] 下载完成: {tmp_path}（{size_mb:.2f} MB）")
                 ok_apk = size_mb > 50
                 # 尝试从 APK 里读版本号（zip 里的 AndroidManifest.xml 文本池）
                 ver = read_apk_version(tmp_path)
                 log(f"[C] APK 内版本号: {ver if ver else '未能读出'}")
-            except Exception as e:
-                log(f"[C] 直链下载异常: {e}")
+            else:
+                log("[C] 未捕获到下载对象")
             # 下载页：是否加载、是否显示版本号
             try:
                 resp = page.goto(DOWNLOAD_PAGE, timeout=90000,
